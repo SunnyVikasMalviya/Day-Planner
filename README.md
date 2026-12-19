@@ -1,7 +1,8 @@
 # Planner API
 
 A minimal FastAPI service for managing users and their todos. User and todo
-records are stored in memory, so data is cleared when the application stops.
+records are stored in the SQLite database `planner.db`, located next to the
+Python files. The app creates the database tables automatically when it starts.
 
 Passwords are accepted at user creation and update, but only salted password
 hashes are retained; password values are never included in API responses.
@@ -12,6 +13,14 @@ hashes are retained; password values are never included in API responses.
 python -m pip install -r requirements.txt
 uvicorn main:app --reload
 ```
+
+To initialize the database manually, run:
+
+```bash
+python init_db.py
+```
+
+The initializer is safe to run more than once.
 
 Open <http://127.0.0.1:8000/docs> for interactive API documentation.
 
@@ -28,7 +37,17 @@ Open <http://127.0.0.1:8000/docs> for interactive API documentation.
 - `DELETE /users/{user_id}/todos/{todo_id}` — delete a todo owned by that user
 
 User creation requires a name, email, mobile number, date of birth, and password.
-City is optional. User-scoped todo routes associate each todo with its user ID.
+City is optional. Passwords must be at least 8 characters. User update requests
+may include any subset of the user fields; an omitted city is unchanged, and
+setting it to `null` clears it.
+
+Todo creation requires a `title`; `description` is optional and `completed`
+defaults to `false`. Todo updates accept any subset of `title`, `description`,
+and `completed`. Deleting a user also deletes their todos from the database.
+
+User-scoped todo routes associate each todo with its user ID. Authentication is
+not implemented, so a `user_id` in a route is not proof of the caller's
+identity.
 Authentication is not implemented, so a `user_id` in a route is not proof of
 the caller's identity.
 
@@ -41,5 +60,14 @@ Example request:
   "mobile_number": "+44123456789",
   "date_of_birth": "1815-12-10",
   "password": "replace-with-a-secure-password"
+}
+```
+
+Example todo request:
+
+```json
+{
+  "title": "Review project plan",
+  "description": "Check the milestones for next week"
 }
 ```

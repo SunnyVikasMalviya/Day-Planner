@@ -1,18 +1,17 @@
 import hashlib
 import secrets
+import sqlite3
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import date
-from itertools import count
 
 from fastapi import FastAPI, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-app = FastAPI(title="Planner")
+from init_db import DEFAULT_DB_PATH, initialize_database
 
-_user_ids = count(1)
-_users: dict[int, "User"] = {}
-_user_password_hashes: dict[int, tuple[bytes, bytes]] = {}
-_todo_ids = count(1)
-_todos: dict[int, dict[int, "Todo"]] = {}
+initialize_database(DEFAULT_DB_PATH)
+app = FastAPI(title="Planner")
 
 
 def _hash_password(password: str) -> tuple[bytes, bytes]:
@@ -21,6 +20,43 @@ def _hash_password(password: str) -> tuple[bytes, bytes]:
         "sha256", password.encode("utf-8"), salt, 310_000
     )
     return salt, password_hash
+
+
+@contextmanager
+def _database_connection() -> Generator[sqlite3.Connection, None, None]:
+    with closing(sqlite3.connect(DEFAULT_DB_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        with connection:
+            yield connection
+
+
+def _get_user(connection: sqlite3.Connection, user_id: int) -> "User":
+    row = connection.execute(
+        "SELECT id, name, email, city, mobile_number, date_of_birth "
+        "FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    return User.model_validate(dict(row))
+
+
+def _get_todo(connection: sqlite3.Connection, user_id: int, todo_id: int) -> "Todo":
+    row = connection.execute(
+        "SELECT id, user_id, title, description, completed "
+        "FROM todos WHERE user_id = ? AND id = ?",
+        (user_id, todo_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Todo not found",
+        )
+    return Todo.model_validate(dict(row))
 
 
 class UserCreate(BaseModel):
@@ -81,62 +117,87 @@ class Todo(BaseModel):
 
 @app.post("/users", response_model=User, status_code=status.HTTP_201_CREATED)
 def create_user(user_data: UserCreate) -> User:
-    user_id = next(_user_ids)
-    user_fields = user_data.model_dump(exclude={"password"})
-    user = User(id=user_id, **user_fields)
-    _users[user.id] = user
-    _user_password_hashes[user.id] = _hash_password(user_data.password)
-    _todos[user.id] = {}
-    return user
+    salt, password_hash = _hash_password(user_data.password)
+    with _database_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO users (
+                name, email, city, mobile_number, date_of_birth,
+                password_salt, password_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_data.name,
+                str(user_data.email),
+                user_data.city,
+                user_data.mobile_number,
+                user_data.date_of_birth.isoformat(),
+                salt,
+                password_hash,
+            ),
+        )
+        if cursor.lastrowid is None:
+            raise RuntimeError("SQLite did not return the new user ID")
+        return _get_user(connection, cursor.lastrowid)
 
 
 @app.get("/users", response_model=list[User])
 def list_users() -> list[User]:
-    return list(_users.values())
+    with _database_connection() as connection:
+        rows = connection.execute(
+            "SELECT id, name, email, city, mobile_number, date_of_birth "
+            "FROM users ORDER BY id"
+        ).fetchall()
+        return [User.model_validate(dict(row)) for row in rows]
 
 
 @app.get("/users/{user_id}", response_model=User)
 def get_user(user_id: int) -> User:
-    user = _users.get(user_id)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return user
+    with _database_connection() as connection:
+        return _get_user(connection, user_id)
 
 
 @app.patch("/users/{user_id}", response_model=User)
 def update_user(user_id: int, user_data: UserUpdate) -> User:
-    user = _users.get(user_id)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-
-    updates = user_data.model_dump(exclude_unset=True)
-    if not updates:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No fields to update",
-        )
-    for field in ("name", "email", "mobile_number", "date_of_birth", "password"):
-        if field in updates and updates[field] is None:
+    with _database_connection() as connection:
+        _get_user(connection, user_id)
+        updates = user_data.model_dump(exclude_unset=True)
+        if not updates:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"{field} cannot be null",
+                detail="No fields to update",
             )
+        for field in ("name", "email", "mobile_number", "date_of_birth", "password"):
+            if field in updates and updates[field] is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"{field} cannot be null",
+                )
 
-    password = updates.pop("password", None)
-    if password is not None:
-        _user_password_hashes[user_id] = _hash_password(password)
-    updated_user = user.model_copy(update=updates)
-    _users[user_id] = updated_user
-    return updated_user
+        password = updates.pop("password", None)
+        if "date_of_birth" in updates:
+            updates["date_of_birth"] = updates["date_of_birth"].isoformat()
+        if password is not None:
+            salt, password_hash = _hash_password(password)
+            updates["password_salt"] = salt
+            updates["password_hash"] = password_hash
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        connection.execute(
+            f"UPDATE users SET {assignments} WHERE id = ?",
+            (*updates.values(), user_id),
+        )
+        return _get_user(connection, user_id)
 
 
 @app.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_user(user_id: int) -> Response:
-    if user_id not in _users:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    del _users[user_id]
-    del _user_password_hashes[user_id]
-    del _todos[user_id]
+    with _database_connection() as connection:
+        cursor = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User not found",
+            )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -146,46 +207,54 @@ def delete_user(user_id: int) -> Response:
     status_code=status.HTTP_201_CREATED,
 )
 def create_todo(user_id: int, todo_data: TodoCreate) -> Todo:
-    if user_id not in _users:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    todo = Todo(
-        id=next(_todo_ids),
-        user_id=user_id,
-        **todo_data.model_dump(),
-    )
-    _todos[user_id][todo.id] = todo
-    return todo
+    with _database_connection() as connection:
+        _get_user(connection, user_id)
+        cursor = connection.execute(
+            "INSERT INTO todos (user_id, title, description) VALUES (?, ?, ?)",
+            (user_id, todo_data.title, todo_data.description),
+        )
+        if cursor.lastrowid is None:
+            raise RuntimeError("SQLite did not return the new todo ID")
+        return _get_todo(connection, user_id, cursor.lastrowid)
 
 
 @app.get("/users/{user_id}/todos", response_model=list[Todo])
 def list_todos(user_id: int) -> list[Todo]:
-    if user_id not in _users:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return list(_todos[user_id].values())
+    with _database_connection() as connection:
+        _get_user(connection, user_id)
+        rows = connection.execute(
+            "SELECT id, user_id, title, description, completed "
+            "FROM todos WHERE user_id = ? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+        return [Todo.model_validate(dict(row)) for row in rows]
 
 
 @app.patch("/users/{user_id}/todos/{todo_id}", response_model=Todo)
 def update_todo(user_id: int, todo_id: int, todo_data: TodoUpdate) -> Todo:
-    if user_id not in _users:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    todo = _todos[user_id].get(todo_id)
-    if todo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Todo not found")
-    updates = todo_data.model_dump(exclude_unset=True)
-    if not updates:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No fields to update",
-        )
-    for field in ("title", "completed"):
-        if field in updates and updates[field] is None:
+    with _database_connection() as connection:
+        _get_user(connection, user_id)
+        _get_todo(connection, user_id, todo_id)
+        updates = todo_data.model_dump(exclude_unset=True)
+        if not updates:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"{field} cannot be null",
+                detail="No fields to update",
             )
-    updated_todo = todo.model_copy(update=updates)
-    _todos[user_id][todo_id] = updated_todo
-    return updated_todo
+        for field in ("title", "completed"):
+            if field in updates and updates[field] is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"{field} cannot be null",
+                )
+        if "completed" in updates:
+            updates["completed"] = int(updates["completed"])
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        connection.execute(
+            f"UPDATE todos SET {assignments} WHERE user_id = ? AND id = ?",
+            (*updates.values(), user_id, todo_id),
+        )
+        return _get_todo(connection, user_id, todo_id)
 
 
 @app.delete(
@@ -193,9 +262,15 @@ def update_todo(user_id: int, todo_id: int, todo_data: TodoUpdate) -> Todo:
     status_code=status.HTTP_204_NO_CONTENT,
 )
 def delete_todo(user_id: int, todo_id: int) -> Response:
-    if user_id not in _users:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if todo_id not in _todos[user_id]:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Todo not found")
-    del _todos[user_id][todo_id]
+    with _database_connection() as connection:
+        _get_user(connection, user_id)
+        cursor = connection.execute(
+            "DELETE FROM todos WHERE user_id = ? AND id = ?",
+            (user_id, todo_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Todo not found",
+            )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
