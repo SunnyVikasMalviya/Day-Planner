@@ -24,6 +24,20 @@ The initializer is safe to run more than once.
 
 Open <http://127.0.0.1:8000/docs> for interactive API documentation.
 
+## Streamlit dashboard
+
+Start the API as described above, then run the dashboard in another terminal:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+The dashboard uses the FastAPI service for all user and task operations. The
+API URL defaults to `http://127.0.0.1:8000`; set `PLANNER_API_URL` if it runs
+elsewhere. Until sign-in is implemented, it creates and uses a `Demo User`
+account for dashboard tasks. Enter a task in the top field and select the plus
+button to add it; selecting a task displays its title in an alert.
+
 ## Endpoints
 
 - `POST /users` — create a user; returns `201 Created`
