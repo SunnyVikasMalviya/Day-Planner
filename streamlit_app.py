@@ -109,7 +109,14 @@ def main() -> None:
         st.error(str(error))
         st.stop()
 
-    st.title("Day Planner")
+    title_column, user_column = st.columns([10, 1])
+    with title_column:
+        st.markdown("### :material/calendar_month: Day-Planner")
+    with user_column:
+        with st.popover(" ", icon=":material/account_circle:", help="User menu"):
+            st.markdown(":material/person: Profile")
+            st.markdown(":material/logout: Logout")
+
     with st.form("add_todo", clear_on_submit=True):
         input_column, button_column = st.columns([8, 1])
         with input_column:

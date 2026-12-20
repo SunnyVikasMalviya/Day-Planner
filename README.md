@@ -35,8 +35,11 @@ streamlit run streamlit_app.py
 The dashboard uses the FastAPI service for all user and task operations. The
 API URL defaults to `http://127.0.0.1:8000`; set `PLANNER_API_URL` if it runs
 elsewhere. Until sign-in is implemented, it creates and uses a `Demo User`
-account for dashboard tasks. Enter a task in the top field and select the plus
-button to add it; selecting a task displays its title in an alert.
+account for dashboard tasks. The header includes a calendar icon, the
+Day-Planner name, and a user menu with Profile and Logout entries; these menu
+entries are display-only because sign-in is not implemented. Enter a task in
+the top field and select the plus button to add it; selecting a task displays
+its title in an alert.
 
 ## Endpoints
 
