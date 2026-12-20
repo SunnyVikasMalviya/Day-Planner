@@ -1,11 +1,10 @@
 import os
-import secrets
+from datetime import date
 from typing import Any
 
 import httpx
 import streamlit as st
 
-DEMO_USER_EMAIL = "dayplanner-demo@example.com"
 API_BASE_URL = os.environ.get("PLANNER_API_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
@@ -46,36 +45,6 @@ def _request_api(method: str, path: str, **kwargs: Any) -> Any:
     return response.json()
 
 
-def _get_or_create_demo_user_id() -> int:
-    users = _request_api("GET", "/users")
-    if not isinstance(users, list):
-        raise PlannerAPIError("Planner API returned an invalid user list.")
-
-    demo_user = next(
-        (
-            user
-            for user in users
-            if isinstance(user, dict) and user.get("email") == DEMO_USER_EMAIL
-        ),
-        None,
-    )
-    if demo_user is None:
-        demo_user = _request_api(
-            "POST",
-            "/users",
-            json={
-                "name": "Demo User",
-                "email": DEMO_USER_EMAIL,
-                "mobile_number": "0000000000",
-                "date_of_birth": "2000-01-01",
-                "password": secrets.token_urlsafe(32),
-            },
-        )
-    if not isinstance(demo_user, dict) or not isinstance(demo_user.get("id"), int):
-        raise PlannerAPIError("Planner API returned an invalid demo user.")
-    return demo_user["id"]
-
-
 def _list_todos(user_id: int) -> list[tuple[int, str]]:
     todos = _request_api("GET", f"/users/{user_id}/todos")
     if not isinstance(todos, list):
@@ -101,13 +70,108 @@ def _add_todo(user_id: int, title: str) -> None:
     )
 
 
-def main() -> None:
-    st.set_page_config(page_title="Day Planner", page_icon="🗓️")
-    try:
-        user_id = _get_or_create_demo_user_id()
-    except PlannerAPIError as error:
-        st.error(str(error))
-        st.stop()
+def _navigate(page: str) -> None:
+    st.session_state["page"] = page
+    st.rerun()
+
+
+def _signup_page() -> None:
+    st.title("Create an account")
+
+    with st.form("signup_form"):
+        name = st.text_input("Name")
+        email = st.text_input("Email")
+        password = st.text_input("Password", type="password")
+        mobile_number = st.text_input("Mobile number (optional)")
+        include_dob = st.checkbox("Add date of birth")
+        dob = (
+            st.date_input(
+                "Date of birth",
+                min_value=date(1900, 1, 1),
+                max_value=date.today(),
+            )
+            if include_dob
+            else None
+        )
+        submitted = st.form_submit_button("Create account", type="primary")
+
+    if submitted:
+        if not name.strip():
+            st.error("Name is required.")
+        elif not email.strip():
+            st.error("Email is required.")
+        elif not password:
+            st.error("Password is required.")
+        else:
+            try:
+                _request_api(
+                    "POST",
+                    "/users",
+                    json={
+                        "name": name.strip(),
+                        "email": email.strip(),
+                        "password": password,
+                        "mobile_number": mobile_number.strip() or None,
+                        "date_of_birth": dob.isoformat() if dob else None,
+                    },
+                )
+            except PlannerAPIError as error:
+                st.error(str(error))
+            else:
+                st.success("Account created successfully.")
+                _navigate("login")
+
+    st.caption("Already have an account?")
+    if st.button("Go to login"):
+        _navigate("login")
+
+
+def _login_page() -> None:
+    st.title("Login")
+
+    with st.form("login_form"):
+        email = st.text_input("Email")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Login", type="primary")
+
+    if submitted:
+        if not email.strip() or not password:
+            st.error("Email and password are required.")
+        else:
+            try:
+                user = _request_api(
+                    "POST",
+                    "/login",
+                    json={"email": email.strip(), "password": password},
+                )
+            except PlannerAPIError as error:
+                st.error(str(error))
+            else:
+                if not isinstance(user, dict) or not isinstance(user.get("id"), int):
+                    st.error("The login response was invalid.")
+                else:
+                    st.session_state["user"] = user
+                    _navigate("dashboard")
+
+    st.caption("Don't have an account?")
+    if st.button("Sign up"):
+        _navigate("signup")
+
+
+def _logout_page() -> None:
+    st.session_state.pop("user", None)
+    st.title("See you soon")
+    if st.button("Login", type="primary"):
+        _navigate("login")
+
+
+def _dashboard_page() -> None:
+    user = st.session_state.get("user")
+    if not isinstance(user, dict) or not isinstance(user.get("id"), int):
+        _navigate("login")
+        return
+
+    user_id = user["id"]
 
     title_column, user_column = st.columns([10, 1])
     with title_column:
@@ -115,7 +179,8 @@ def main() -> None:
     with user_column:
         with st.popover(" ", icon=":material/account_circle:", help="User menu"):
             st.markdown(":material/person: Profile")
-            st.markdown(":material/logout: Logout")
+            if st.button(":material/logout: Logout", use_container_width=True):
+                _navigate("logout")
 
     with st.form("add_todo", clear_on_submit=True):
         input_column, button_column = st.columns([8, 1])
@@ -161,6 +226,22 @@ def main() -> None:
     selected_title = st.session_state.get("selected_todo_title")
     if selected_title:
         st.info(selected_title)
+
+
+def main() -> None:
+    st.set_page_config(page_title="Day Planner", page_icon="🗓️")
+    if "page" not in st.session_state:
+        st.session_state["page"] = "login"
+
+    page = st.session_state["page"]
+    if page == "signup":
+        _signup_page()
+    elif page == "logout":
+        _logout_page()
+    elif page == "dashboard":
+        _dashboard_page()
+    else:
+        _login_page()
 
 
 if __name__ == "__main__":

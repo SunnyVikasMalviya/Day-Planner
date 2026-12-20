@@ -34,16 +34,15 @@ streamlit run streamlit_app.py
 
 The dashboard uses the FastAPI service for all user and task operations. The
 API URL defaults to `http://127.0.0.1:8000`; set `PLANNER_API_URL` if it runs
-elsewhere. Until sign-in is implemented, it creates and uses a `Demo User`
-account for dashboard tasks. The header includes a calendar icon, the
-Day-Planner name, and a user menu with Profile and Logout entries; these menu
-entries are display-only because sign-in is not implemented. Enter a task in
-the top field and select the plus button to add it; selecting a task displays
-its title in an alert.
+elsewhere. The app opens on the login page. After login, the header includes a
+calendar icon, the Day-Planner name, and a user menu with Profile and Logout
+entries. Enter a task in the top field and select the plus button to add it;
+selecting a task displays its title in an alert.
 
 ## Endpoints
 
 - `POST /users` — create a user; returns `201 Created`
+- `POST /login` — authenticate by email and password
 - `GET /users` — list users
 - `GET /users/{user_id}` — retrieve one user; returns `404` if it does not exist
 - `PATCH /users/{user_id}` — update a user's supplied fields
@@ -53,20 +52,17 @@ its title in an alert.
 - `PATCH /users/{user_id}/todos/{todo_id}` — update a todo owned by that user
 - `DELETE /users/{user_id}/todos/{todo_id}` — delete a todo owned by that user
 
-User creation requires a name, email, mobile number, date of birth, and password.
-City is optional. Passwords must be at least 8 characters. User update requests
-may include any subset of the user fields; an omitted city is unchanged, and
-setting it to `null` clears it.
+User creation requires a name, email, and password. Mobile number and date of
+birth are optional. User update requests may include any subset of the user
+fields; setting mobile number or date of birth to `null` clears it.
 
 Todo creation requires a `title`; `description` is optional and `completed`
 defaults to `false`. Todo updates accept any subset of `title`, `description`,
 and `completed`. Deleting a user also deletes their todos from the database.
 
-User-scoped todo routes associate each todo with its user ID. Authentication is
-not implemented, so a `user_id` in a route is not proof of the caller's
-identity.
-Authentication is not implemented, so a `user_id` in a route is not proof of
-the caller's identity.
+User-scoped todo routes associate each todo with its user ID. The Streamlit app
+stores the authenticated user in session state; API todo routes remain scoped
+by the user ID passed in each route.
 
 Example request:
 

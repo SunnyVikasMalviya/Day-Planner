@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import secrets
 import sqlite3
 from collections.abc import Generator
@@ -33,7 +34,7 @@ def _database_connection() -> Generator[sqlite3.Connection, None, None]:
 
 def _get_user(connection: sqlite3.Connection, user_id: int) -> "User":
     row = connection.execute(
-        "SELECT id, name, email, city, mobile_number, date_of_birth "
+        "SELECT id, name, email, mobile_number, date_of_birth "
         "FROM users WHERE id = ?",
         (user_id,),
     ).fetchone()
@@ -43,6 +44,15 @@ def _get_user(connection: sqlite3.Connection, user_id: int) -> "User":
             detail="User not found",
         )
     return User.model_validate(dict(row))
+
+
+def _verify_password(
+    password: str, password_salt: bytes, password_hash: bytes
+) -> bool:
+    candidate_hash = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), password_salt, 310_000
+    )
+    return hmac.compare_digest(candidate_hash, password_hash)
 
 
 def _get_todo(connection: sqlite3.Connection, user_id: int, todo_id: int) -> "Todo":
@@ -64,10 +74,9 @@ class UserCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
-    city: str | None = Field(default=None, max_length=100)
-    mobile_number: str = Field(min_length=1, max_length=32)
-    date_of_birth: date
-    password: str = Field(min_length=8)
+    mobile_number: str | None = Field(default=None, max_length=32)
+    date_of_birth: date | None = None
+    password: str = Field(min_length=1)
 
 
 class UserUpdate(BaseModel):
@@ -75,10 +84,9 @@ class UserUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
     email: EmailStr | None = None
-    city: str | None = Field(default=None, max_length=100)
     mobile_number: str | None = Field(default=None, min_length=1, max_length=32)
     date_of_birth: date | None = None
-    password: str | None = Field(default=None, min_length=8)
+    password: str | None = Field(default=None, min_length=1)
 
 
 class User(BaseModel):
@@ -87,9 +95,15 @@ class User(BaseModel):
     id: int
     name: str
     email: EmailStr
-    city: str | None = None
-    mobile_number: str
-    date_of_birth: date
+    mobile_number: str | None = None
+    date_of_birth: date | None = None
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    email: EmailStr
+    password: str = Field(min_length=1)
 
 
 class TodoCreate(BaseModel):
@@ -119,33 +133,64 @@ class Todo(BaseModel):
 def create_user(user_data: UserCreate) -> User:
     salt, password_hash = _hash_password(user_data.password)
     with _database_connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO users (
-                name, email, city, mobile_number, date_of_birth,
-                password_salt, password_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_data.name,
-                str(user_data.email),
-                user_data.city,
-                user_data.mobile_number,
-                user_data.date_of_birth.isoformat(),
-                salt,
-                password_hash,
-            ),
-        )
+        try:
+            cursor = connection.execute(
+                """
+                INSERT INTO users (
+                    name, email, mobile_number, date_of_birth,
+                    password_salt, password_hash
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_data.name,
+                    str(user_data.email).lower(),
+                    user_data.mobile_number,
+                    (
+                        user_data.date_of_birth.isoformat()
+                        if user_data.date_of_birth is not None
+                        else None
+                    ),
+                    salt,
+                    password_hash,
+                ),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            ) from error
         if cursor.lastrowid is None:
             raise RuntimeError("SQLite did not return the new user ID")
         return _get_user(connection, cursor.lastrowid)
+
+
+@app.post("/login", response_model=User)
+def login(login_data: LoginRequest) -> User:
+    with _database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT id, name, email, mobile_number, date_of_birth,
+                   password_salt, password_hash
+            FROM users
+            WHERE lower(email) = lower(?)
+            """,
+            (str(login_data.email).lower(),),
+        ).fetchone()
+        if row is None or not _verify_password(
+            login_data.password, row["password_salt"], row["password_hash"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password. Please sign up if you do not have an account.",
+            )
+        return _get_user(connection, row["id"])
 
 
 @app.get("/users", response_model=list[User])
 def list_users() -> list[User]:
     with _database_connection() as connection:
         rows = connection.execute(
-            "SELECT id, name, email, city, mobile_number, date_of_birth "
+            "SELECT id, name, email, mobile_number, date_of_birth "
             "FROM users ORDER BY id"
         ).fetchall()
         return [User.model_validate(dict(row)) for row in rows]
@@ -167,7 +212,7 @@ def update_user(user_id: int, user_data: UserUpdate) -> User:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="No fields to update",
             )
-        for field in ("name", "email", "mobile_number", "date_of_birth", "password"):
+        for field in ("name", "email", "password"):
             if field in updates and updates[field] is None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -175,8 +220,14 @@ def update_user(user_id: int, user_data: UserUpdate) -> User:
                 )
 
         password = updates.pop("password", None)
+        if "email" in updates:
+            updates["email"] = str(updates["email"]).lower()
         if "date_of_birth" in updates:
-            updates["date_of_birth"] = updates["date_of_birth"].isoformat()
+            updates["date_of_birth"] = (
+                updates["date_of_birth"].isoformat()
+                if updates["date_of_birth"] is not None
+                else None
+            )
         if password is not None:
             salt, password_hash = _hash_password(password)
             updates["password_salt"] = salt
