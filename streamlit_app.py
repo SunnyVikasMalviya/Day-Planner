@@ -45,20 +45,22 @@ def _request_api(method: str, path: str, **kwargs: Any) -> Any:
     return response.json()
 
 
-def _list_todos(user_id: int) -> list[tuple[int, str]]:
+def _list_todos(user_id: int) -> list[tuple[int, str, str]]:
     todos = _request_api("GET", f"/users/{user_id}/todos")
     if not isinstance(todos, list):
         raise PlannerAPIError("Planner API returned an invalid task list.")
 
     result = []
+    valid_statuses = {"NEW", "IN_PROGRESS", "DONE", "DELETED"}
     for todo in todos:
         if (
             not isinstance(todo, dict)
             or not isinstance(todo.get("id"), int)
             or not isinstance(todo.get("title"), str)
+            or todo.get("status") not in valid_statuses
         ):
             raise PlannerAPIError("Planner API returned an invalid task.")
-        result.append((todo["id"], todo["title"]))
+        result.append((todo["id"], todo["title"], todo["status"]))
     return result
 
 
@@ -68,6 +70,18 @@ def _add_todo(user_id: int, title: str) -> None:
         f"/users/{user_id}/todos",
         json={"title": title},
     )
+
+
+def _set_todo_status(user_id: int, todo_id: int, todo_status: str) -> None:
+    _request_api(
+        "PATCH",
+        f"/users/{user_id}/todos/{todo_id}",
+        json={"status": todo_status},
+    )
+
+
+def _delete_todo(user_id: int, todo_id: int) -> None:
+    _request_api("DELETE", f"/users/{user_id}/todos/{todo_id}")
 
 
 def _navigate(page: str) -> None:
@@ -221,9 +235,91 @@ def _dashboard_page() -> None:
     if not todos:
         st.caption("Your tasks will appear here.")
     else:
-        for todo_id, todo_title in todos:
-            if st.button(todo_title, key=f"todo_{todo_id}", use_container_width=True):
-                st.session_state["selected_todo_title"] = todo_title
+        status_labels = {
+            "NEW": ("NEW", "#2563eb"),
+            "IN_PROGRESS": ("WIP", "#d97706"),
+            "DONE": ("DONE", "#15803d"),
+            "DELETED": ("DEL", "#6b7280"),
+        }
+        for todo_id, todo_title, todo_status in todos:
+            with st.container(border=True):
+                status_column, title_column, next_column, delete_column = st.columns(
+                    [1.2, 7, 0.8, 0.8],
+                    vertical_alignment="center",
+                )
+                label, color = status_labels[todo_status]
+                status_column.markdown(
+                    f'<span style="display:inline-block;padding:0.2rem 0.6rem;'
+                    f'border-radius:999px;background:{color};color:white;'
+                    f'font-size:0.75rem;font-weight:600">{label}</span>',
+                    unsafe_allow_html=True,
+                )
+                if title_column.button(
+                    todo_title,
+                    key=f"todo_{todo_id}",
+                    disabled=todo_status == "DELETED",
+                    use_container_width=True,
+                ):
+                    st.session_state["selected_todo_title"] = todo_title
+
+                if todo_status == "NEW":
+                    next_status = "IN_PROGRESS"
+                elif todo_status == "IN_PROGRESS":
+                    next_status = "DONE"
+                else:
+                    next_status = None
+
+                if next_status is not None:
+                    if next_column.button(
+                        ":material/arrow_forward:",
+                        key=f"advance_todo_{todo_id}",
+                        help=(
+                            "Start task"
+                            if todo_status == "NEW"
+                            else "Complete task"
+                        ),
+                        use_container_width=True,
+                    ):
+                        try:
+                            _set_todo_status(user_id, todo_id, next_status)
+                        except PlannerAPIError as error:
+                            st.error(str(error))
+                            st.stop()
+                        st.rerun()
+                elif todo_status == "DONE":
+                    next_column.button(
+                        ":material/check_circle:",
+                        key=f"done_todo_{todo_id}",
+                        help="Completed",
+                        disabled=True,
+                        use_container_width=True,
+                    )
+
+                if todo_status == "DELETED":
+                    if delete_column.button(
+                        ":material/restore:",
+                        key=f"restore_todo_{todo_id}",
+                        help="Restore task",
+                        use_container_width=True,
+                    ):
+                        try:
+                            _set_todo_status(user_id, todo_id, "NEW")
+                        except PlannerAPIError as error:
+                            st.error(str(error))
+                            st.stop()
+                        st.rerun()
+                elif delete_column.button(
+                    ":material/delete:",
+                    key=f"delete_todo_{todo_id}",
+                    help="Delete task",
+                    use_container_width=True,
+                ):
+                    try:
+                        _delete_todo(user_id, todo_id)
+                    except PlannerAPIError as error:
+                        st.error(str(error))
+                        st.stop()
+                    st.rerun()
 
     selected_title = st.session_state.get("selected_todo_title")
     if selected_title:

@@ -4,7 +4,8 @@ import secrets
 import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
+from enum import Enum
 
 from fastapi import FastAPI, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
@@ -57,7 +58,8 @@ def _verify_password(
 
 def _get_todo(connection: sqlite3.Connection, user_id: int, todo_id: int) -> "Todo":
     row = connection.execute(
-        "SELECT id, user_id, title, description, completed "
+        "SELECT id, user_id, title, description, status, new_at, "
+        "in_progress_at, done_at, deleted_at "
         "FROM todos WHERE user_id = ? AND id = ?",
         (user_id, todo_id),
     ).fetchone()
@@ -66,7 +68,56 @@ def _get_todo(connection: sqlite3.Connection, user_id: int, todo_id: int) -> "To
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Todo not found",
         )
-    return Todo.model_validate(dict(row))
+    todo_data = dict(row)
+    todo_data["completed"] = todo_data["status"] == TodoStatus.DONE
+    return Todo.model_validate(todo_data)
+
+
+class TodoStatus(str, Enum):
+    NEW = "NEW"
+    IN_PROGRESS = "IN_PROGRESS"
+    DONE = "DONE"
+    DELETED = "DELETED"
+
+
+_ALLOWED_TODO_TRANSITIONS = {
+    TodoStatus.NEW: {TodoStatus.IN_PROGRESS, TodoStatus.DELETED},
+    TodoStatus.IN_PROGRESS: {TodoStatus.DONE, TodoStatus.DELETED},
+    TodoStatus.DONE: {TodoStatus.DELETED},
+    TodoStatus.DELETED: {TodoStatus.NEW},
+}
+_TODO_STATUS_TIMESTAMP_COLUMNS = {
+    TodoStatus.NEW: "new_at",
+    TodoStatus.IN_PROGRESS: "in_progress_at",
+    TodoStatus.DONE: "done_at",
+    TodoStatus.DELETED: "deleted_at",
+}
+
+
+def _transition_todo(
+    connection: sqlite3.Connection,
+    user_id: int,
+    todo_id: int,
+    new_status: TodoStatus,
+) -> "Todo":
+    todo = _get_todo(connection, user_id, todo_id)
+    if new_status not in _ALLOWED_TODO_TRANSITIONS[todo.status]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Todo cannot transition from {todo.status.value} "
+                f"to {new_status.value}"
+            ),
+        )
+
+    timestamp_column = _TODO_STATUS_TIMESTAMP_COLUMNS[new_status]
+    timestamp = datetime.now(timezone.utc).isoformat()
+    connection.execute(
+        f"UPDATE todos SET status = ?, {timestamp_column} = ? "
+        "WHERE user_id = ? AND id = ?",
+        (new_status.value, timestamp, user_id, todo_id),
+    )
+    return _get_todo(connection, user_id, todo_id)
 
 
 class UserCreate(BaseModel):
@@ -118,7 +169,7 @@ class TodoUpdate(BaseModel):
 
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
-    completed: bool | None = None
+    status: TodoStatus | None = None
 
 
 class Todo(BaseModel):
@@ -126,6 +177,11 @@ class Todo(BaseModel):
     user_id: int
     title: str
     description: str | None = None
+    status: TodoStatus
+    new_at: datetime | None = None
+    in_progress_at: datetime | None = None
+    done_at: datetime | None = None
+    deleted_at: datetime | None = None
     completed: bool = False
 
 
@@ -260,9 +316,11 @@ def delete_user(user_id: int) -> Response:
 def create_todo(user_id: int, todo_data: TodoCreate) -> Todo:
     with _database_connection() as connection:
         _get_user(connection, user_id)
+        created_at = datetime.now(timezone.utc).isoformat()
         cursor = connection.execute(
-            "INSERT INTO todos (user_id, title, description) VALUES (?, ?, ?)",
-            (user_id, todo_data.title, todo_data.description),
+            "INSERT INTO todos (user_id, title, description, new_at) "
+            "VALUES (?, ?, ?, ?)",
+            (user_id, todo_data.title, todo_data.description, created_at),
         )
         if cursor.lastrowid is None:
             raise RuntimeError("SQLite did not return the new todo ID")
@@ -274,11 +332,17 @@ def list_todos(user_id: int) -> list[Todo]:
     with _database_connection() as connection:
         _get_user(connection, user_id)
         rows = connection.execute(
-            "SELECT id, user_id, title, description, completed "
+            "SELECT id, user_id, title, description, status, new_at, "
+            "in_progress_at, done_at, deleted_at "
             "FROM todos WHERE user_id = ? ORDER BY id",
             (user_id,),
         ).fetchall()
-        return [Todo.model_validate(dict(row)) for row in rows]
+        result = []
+        for row in rows:
+            todo_data = dict(row)
+            todo_data["completed"] = todo_data["status"] == TodoStatus.DONE
+            result.append(Todo.model_validate(todo_data))
+        return result
 
 
 @app.patch("/users/{user_id}/todos/{todo_id}", response_model=Todo)
@@ -292,19 +356,21 @@ def update_todo(user_id: int, todo_id: int, todo_data: TodoUpdate) -> Todo:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="No fields to update",
             )
-        for field in ("title", "completed"):
+        for field in ("title", "status"):
             if field in updates and updates[field] is None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail=f"{field} cannot be null",
                 )
-        if "completed" in updates:
-            updates["completed"] = int(updates["completed"])
-        assignments = ", ".join(f"{field} = ?" for field in updates)
-        connection.execute(
-            f"UPDATE todos SET {assignments} WHERE user_id = ? AND id = ?",
-            (*updates.values(), user_id, todo_id),
-        )
+        new_status = updates.pop("status", None)
+        if new_status is not None:
+            _transition_todo(connection, user_id, todo_id, new_status)
+        if updates:
+            assignments = ", ".join(f"{field} = ?" for field in updates)
+            connection.execute(
+                f"UPDATE todos SET {assignments} WHERE user_id = ? AND id = ?",
+                (*updates.values(), user_id, todo_id),
+            )
         return _get_todo(connection, user_id, todo_id)
 
 
@@ -315,13 +381,7 @@ def update_todo(user_id: int, todo_id: int, todo_data: TodoUpdate) -> Todo:
 def delete_todo(user_id: int, todo_id: int) -> Response:
     with _database_connection() as connection:
         _get_user(connection, user_id)
-        cursor = connection.execute(
-            "DELETE FROM todos WHERE user_id = ? AND id = ?",
-            (user_id, todo_id),
-        )
-        if cursor.rowcount == 0:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Todo not found",
-            )
+        todo = _get_todo(connection, user_id, todo_id)
+        if todo.status != TodoStatus.DELETED:
+            _transition_todo(connection, user_id, todo_id, TodoStatus.DELETED)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
