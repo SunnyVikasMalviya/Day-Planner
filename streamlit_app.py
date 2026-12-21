@@ -150,6 +150,7 @@ def _login_page() -> None:
                 if not isinstance(user, dict) or not isinstance(user.get("id"), int):
                     st.error("The login response was invalid.")
                 else:
+                    st.session_state.pop("selected_todo_title", None)
                     st.session_state["user"] = user
                     _navigate("dashboard")
 
@@ -160,6 +161,7 @@ def _login_page() -> None:
 
 def _logout_page() -> None:
     st.session_state.pop("user", None)
+    st.session_state.pop("selected_todo_title", None)
     st.title("See you soon")
     if st.button("Login", type="primary"):
         _navigate("login")

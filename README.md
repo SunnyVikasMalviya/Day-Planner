@@ -37,7 +37,8 @@ API URL defaults to `http://127.0.0.1:8000`; set `PLANNER_API_URL` if it runs
 elsewhere. The app opens on the login page. After login, the header includes a
 calendar icon, the Day-Planner name, and a user menu with Profile and Logout
 entries. Enter a task in the top field and select the plus button to add it;
-selecting a task displays its title in an alert.
+selecting a task displays its title in an alert. The alert is cleared when you
+log out or sign in to another account.
 
 ## Endpoints
 
