@@ -1,0 +1,16 @@
+These are aspirational features that can be worked upon by OrangeCompass.
+
+- Users can add states. Like (Planned State, Todo, Paused, Stopped)
+- Users can decide flow of states.
+- Drag and drop todo to new position in sequence.
+- Priority of a todo.
+- Add time taken to complete a todo. Max 8 hours.
+- Events. Plan in advance for a specific day.
+- Weekly/Monthly advance planner.
+- Group todos. Add new group, Group description, delete all todos when group is deleted.
+- Separate sections for all todos and planned todos.
+- Move items to next day todo automatically. Moved items to unplanned todos automatically.
+- Time todos. Any todo lasting more than 3 days gets flagged.
+- User Integrity score.
+- Create teams using email ID.
+- People can assign todo to other people.
