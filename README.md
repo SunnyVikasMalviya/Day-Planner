@@ -50,16 +50,29 @@ log out or sign in to another account.
 - `DELETE /users/{user_id}` — delete a user and their todos
 - `POST /users/{user_id}/todos` — add a todo for a user
 - `GET /users/{user_id}/todos` — list a user's todos
-- `PATCH /users/{user_id}/todos/{todo_id}` — update a todo owned by that user
-- `DELETE /users/{user_id}/todos/{todo_id}` — delete a todo owned by that user
+- `PATCH /users/{user_id}/todos/{todo_id}` — update a todo owned by that user,
+  including valid status transitions
+- `DELETE /users/{user_id}/todos/{todo_id}` — mark a todo owned by that user
+  as deleted
 
 User creation requires a name, email, and password. Mobile number and date of
 birth are optional. User update requests may include any subset of the user
 fields; setting mobile number or date of birth to `null` clears it.
 
-Todo creation requires a `title`; `description` is optional and `completed`
-defaults to `false`. Todo updates accept any subset of `title`, `description`,
-and `completed`. Deleting a user also deletes their todos from the database.
+Todo creation requires a `title`; `description` is optional. New todos start in
+`NEW`. Todo updates accept any subset of `title`, `description`, and
+`status`; status changes follow `NEW > IN_PROGRESS > DONE`. Any state can be
+changed to `DELETED`, and deleted todos can only be restored to `NEW`. Deleting
+a todo through its endpoint marks it `DELETED` rather than removing it; deleted
+todos remain in the list. Each todo includes `new_at`, `in_progress_at`,
+`done_at`, and `deleted_at` timestamps, which are updated whenever it enters
+the corresponding state. The `completed` response field remains as a
+compatibility field derived from status. Deleting a user still deletes their
+todos from the database.
+
+The dashboard displays a status capsule and provides controls to advance,
+delete, or restore each todo. Completed todos retain a disabled completion
+indicator; deleted todos are greyed out and can be restored.
 
 User-scoped todo routes associate each todo with its user ID. The Streamlit app
 stores the authenticated user in session state; API todo routes remain scoped

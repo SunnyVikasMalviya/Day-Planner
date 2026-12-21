@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_DB_PATH = Path(__file__).with_name("planner.db")
@@ -72,6 +73,51 @@ def initialize_database(database_path: str | Path = DEFAULT_DB_PATH) -> None:
             connection.execute("COMMIT")
             connection.execute("PRAGMA foreign_keys = ON")
 
+        existing_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        migration_time = datetime.now(timezone.utc).isoformat()
+        if "todos" in existing_tables:
+            todo_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(todos)").fetchall()
+            }
+            if "status" not in todo_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE todos ADD COLUMN status TEXT NOT NULL DEFAULT 'NEW'
+                        CHECK(status IN ('NEW', 'IN_PROGRESS', 'DONE', 'DELETED'))
+                    """
+                )
+                if "completed" in todo_columns:
+                    connection.execute(
+                        """
+                        UPDATE todos SET status = 'DONE'
+                        WHERE completed = 1
+                        """
+                    )
+            for column in ("new_at", "in_progress_at", "done_at", "deleted_at"):
+                if column not in todo_columns:
+                    connection.execute(f"ALTER TABLE todos ADD COLUMN {column} TEXT")
+
+            connection.execute(
+                "UPDATE todos SET new_at = ? WHERE new_at IS NULL",
+                (migration_time,),
+            )
+            for state, column in (
+                ("IN_PROGRESS", "in_progress_at"),
+                ("DONE", "done_at"),
+                ("DELETED", "deleted_at"),
+            ):
+                connection.execute(
+                    f"UPDATE todos SET {column} = ? "
+                    f"WHERE status = ? AND {column} IS NULL",
+                    (migration_time, state),
+                )
+
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -94,8 +140,12 @@ def initialize_database(database_path: str | Path = DEFAULT_DB_PATH) -> None:
                     REFERENCES users(id) ON DELETE CASCADE,
                 title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
                 description TEXT,
-                completed INTEGER NOT NULL DEFAULT 0
-                    CHECK(completed IN (0, 1))
+                status TEXT NOT NULL DEFAULT 'NEW'
+                    CHECK(status IN ('NEW', 'IN_PROGRESS', 'DONE', 'DELETED')),
+                new_at TEXT,
+                in_progress_at TEXT,
+                done_at TEXT,
+                deleted_at TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_todos_user_id
